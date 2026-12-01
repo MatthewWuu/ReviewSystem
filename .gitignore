@@ -1,0 +1,7 @@
+dev/pgtmp.*
+dev/*.log
+dev/ui/build/
+dev/ui/.npm-cache/
+node_modules/
+.DS_Store
+dev/.secrets/
