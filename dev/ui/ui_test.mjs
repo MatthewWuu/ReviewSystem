@@ -376,5 +376,116 @@ await step('admin: exports', async () => {
   assert.ok(full.submission_history.length >= 1);
 });
 
+// ------------------------------------------------------------------ dietitian writing
+const casesIn = readFileSync(new URL('examples/nhanes_demo/writing_cases.jsonl', ROOT), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+async function signInAs(userId) {
+  if ($$('button').some((b) => b.textContent === 'Sign out')) { button('Sign out').click(); await settle(); }
+  const u = sb.users.find((x) => x.id === userId);
+  setValue($('input[type=email]'), u.email);
+  setValue($('input[type=password]'), u.password);
+  $('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await settle();
+}
+
+await step('admin: writing tab auto-assigns cases to dietitians', async () => {
+  for (const c of casesIn.slice(0, 2)) sb.insertRow('writing_cases', { ...c });
+  await go('#admin-writing');
+  assert.match(text(), /Import cases/);
+  assert.match(text(), /2 case\(s\) have no writer yet/);
+  button('Assign').click();
+  await settle();
+  const call = sb.calls.filter((c) => c.rpc === 'auto_assign_writing').pop();
+  assert.equal(call.args.p_per_case, 1);
+  assert.equal(sb.db.writing_tasks.length, 2);
+  assert.match(text(), /Writing tasks \(2\)/);
+  assert.match(text(), /0 \/ 1 submitted/);
+  $$('button').find((b) => b.textContent === 'Preview').click();
+  await settle();
+  assert.match(text(), /Food intake yesterday/);
+});
+
+const wt = () => sb.db.writing_tasks[0];
+await step('dietitian sees the case and the template, and cannot submit the empty template', async () => {
+  await signInAs(wt().writer_id);
+  assert.match(text(), /Reports to write/);
+  assert.match(text(), /0 of 1 submitted/);
+  button('Start next report').click();
+  await settle();
+  assert.equal(window.location.hash, `#write-${wt().id}`);
+  assert.match(text(), /Measurements/);
+  assert.match(text(), /Food intake yesterday/);
+  const ta = $('textarea.writer-editor');
+  assert.ok(ta.value.startsWith('## Priorities'), 'editor starts from the template');
+  button('Submit report').click();
+  await settle();
+  assert.ok(toasts.some((t) => /empty template/.test(t)), toasts.join('|'));
+  assert.equal($('.modal'), null, 'no confirmation for an invalid report');
+});
+
+const WRITTEN = `## Priorities
+
+1. Blood pressure: sodium from soup, crackers and deli meat.
+
+## Recommendations
+
+### Replace
+
+| Current food | Swap with | Priority | Why |
+|---|---|---|---|
+| Canned soup | Low-sodium soup | High | About half the day's sodium. |
+
+## Summary for the patient
+
+Keep the fruit and milk you have now. Choose low-sodium soup and unsalted crackers, and cook with herbs.
+`;
+
+await step('dietitian writes, previews, saves and submits; the report enters review blind', async () => {
+  const ta = $('textarea.writer-editor');
+  setValue(ta, WRITTEN);
+  assert.match(text(), /Unsaved changes/);
+  button('Save draft').click();
+  await settle();
+  assert.equal(wt().body_md, WRITTEN);
+  assert.equal(wt().status, 'in_progress');
+  button('Preview').click();
+  assert.ok($('.writer-preview table'), 'preview renders the table');
+  assert.equal($('textarea.writer-editor').hidden, true);
+  button('Write').click();
+  button('Submit report').click();
+  await dialog(true);
+  await settle();
+  assert.equal(wt().status, 'submitted');
+  const rep = sb.db.reports.find((r) => r.id === wt().report_id);
+  const src = sb.db.report_sources.find((s) => s.report_id === rep.id);
+  const writer = sb.db.profiles.find((p) => p.id === wt().writer_id);
+  assert.equal(src.source_type, 'dietitian');
+  assert.equal(src.author_email, writer.email);
+  assert.equal(rep.title, sb.db.writing_cases.find((c) => c.id === wt().case_id).title);
+  assert.equal(window.location.hash, '#home');
+  assert.match(text(), /1 of 1 submitted/);
+  await go(`#write-${wt().id}`);
+  assert.match(text(), /This report is locked/);
+  assert.ok($('.writer-preview') && !$('.writer-preview').hidden, 'submitted report shown as preview');
+  assert.ok(!$$('button').some((b) => b.textContent === 'Submit report' && !b.hidden));
+});
+
+await step('admin: written report is listed as dietitian; reopen withdraws it', async () => {
+  await signInAs(admin.id);
+  await go('#admin-reports');
+  assert.match(text(), /dietitian · /);
+  await go('#admin-overview');
+  assert.match(text(), /Reports written by dietitians/);
+  await go('#admin-writing');
+  assert.match(text(), /1 \/ 1 submitted/);
+  const rid = wt().report_id;
+  $$('button').find((b) => b.textContent === 'Reopen').click();
+  await dialog(true);
+  await settle();
+  assert.equal(wt().status, 'in_progress');
+  assert.ok(!sb.db.reports.some((r) => r.id === rid));
+  await go(`#write-${wt().id}`);
+  assert.match(text(), /Read-only view of/);
+});
+
 console.log(`\n${passed} UI steps passed`);
 process.exit(0);

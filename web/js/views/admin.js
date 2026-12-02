@@ -6,12 +6,12 @@ import {
 } from '../util.js';
 import { renderForm } from '../form.js';
 import { validateDefinition } from '../rubric.js';
-import { parseReportFile } from '../reports.js';
+import { parseReportFile, parseCaseFile } from '../reports.js';
 import { reviewsWide, reviewsLong, toCSV, COMMENT_COLS } from '../export.js';
 
 const TABS = [
   ['overview', 'Progress'], ['reports', 'Reports'], ['people', 'People'],
-  ['assign', 'Assignments'], ['rubrics', 'Rubrics'], ['export', 'Export'],
+  ['assign', 'Assignments'], ['writing', 'Writing'], ['rubrics', 'Rubrics'], ['export', 'Export'],
 ];
 
 export async function adminView(main, ctx, tab) {
@@ -21,7 +21,7 @@ export async function adminView(main, ctx, tab) {
     h('div', { class: 'page-head' }, h('h1', {}, 'Admin')),
     h('nav', { class: 'tabs' }, TABS.map(([k, label]) => h('a', { href: `#admin-${k}`, class: k === tab ? 'active' : '' }, label))),
     body);
-  const views = { overview, reports, people, assign, rubrics, exportTab };
+  const views = { overview, reports, people, assign, writing, rubrics, exportTab };
   await views[tab === 'export' ? 'exportTab' : tab](body, ctx);
 }
 
@@ -46,8 +46,9 @@ function table(headers, rows) {
 
 // ------------------------------------------------------------------ progress
 async function overview(body) {
-  const { profiles, reports: reps, assignments } = await loadAll();
+  const [{ profiles, reports: reps, assignments }, wtasks] = await Promise.all([loadAll(), api.listWritingTasks()]);
   const sub = assignments.filter((a) => a.status === 'submitted');
+  const wsub = wtasks.filter((t) => t.status === 'submitted').length;
   const perReport = new Map(reps.map((r) => [r.id, { assigned: 0, submitted: 0 }]));
   for (const a of assignments) {
     const c = perReport.get(a.report_id);
@@ -64,7 +65,8 @@ async function overview(body) {
       stat('Reviews submitted', `${sub.length} / ${assignments.length}`,
         assignments.length ? `${Math.round((100 * sub.length) / assignments.length)}%` : ''),
       stat('Reports fully reviewed', `${fully} / ${reps.length}`),
-      stat('Median active time per review', medSec == null ? '—' : fmtMinutes(medSec))),
+      stat('Median active time per review', medSec == null ? '—' : fmtMinutes(medSec)),
+      wtasks.length ? stat('Reports written by dietitians', `${wsub} / ${wtasks.length}`, 'see the Writing tab') : null),
     h('h2', {}, 'Reviewers'),
     table(['Reviewer', 'Role', 'Assigned', 'Not started', 'In progress', 'Submitted', 'Median time', 'Last activity'],
       profiles.map((p) => {
@@ -326,6 +328,150 @@ async function assign(body, ctx) {
     h('table', { class: 'table' },
       h('thead', {}, h('tr', {}, ['Report', 'Reviewer', 'Rubric', 'Status', 'Updated', ''].map((x) => h('th', {}, x)))),
       tbody));
+}
+
+// ------------------------------------------------------------------ writing
+const CASE_FORMAT = `[
+  {
+    "external_id": "nhanes_62019",          // unique, stable id
+    "title": "Case 012",                    // shown to the writer, and later to reviewers of the report
+    "case_md": "### Patient\\n…",            // the case information the dietitian writes from, Markdown
+    "template_md": "## Priorities\\n…",      // optional: the editor's starting text; use the same
+                                            // template as the AI reports so reviewers cannot tell them apart
+    "batch": "pilot1",                      // optional
+    "meta": {}                              // optional notes for the study team
+  }
+]`;
+
+async function writing(body, ctx) {
+  const [cases, tasks, profiles] = await Promise.all([api.listWritingCases(), api.listWritingTasks(), api.listProfiles()]);
+  const caseById = new Map(cases.map((c) => [c.id, c]));
+  const profById = new Map(profiles.map((p) => [p.id, p]));
+  const writers = profiles.filter((p) => p.active && p.role === 'reviewer');
+  const batches = [...new Set(cases.map((c) => c.batch).filter(Boolean))].sort();
+
+  // import
+  const fileIn = h('input', { type: 'file', accept: '.json,.jsonl,application/json' });
+  const status = h('div', {});
+  const importBtn = h('button', { class: 'primary', type: 'button', disabled: true }, 'Import');
+  let parsed = null;
+  fileIn.addEventListener('change', async () => {
+    parsed = null; importBtn.disabled = true; status.replaceChildren();
+    const f = fileIn.files[0];
+    if (!f) return;
+    try {
+      const { items, errs } = parseCaseFile(await f.text());
+      if (errs.length) {
+        status.append(h('div', { class: 'error-box' }, h('strong', {}, `${errs.length} problem(s):`), h('ul', {}, errs.slice(0, 30).map((e) => h('li', {}, e)))));
+        return;
+      }
+      const existing = new Set(cases.map((c) => c.external_id));
+      const nNew = items.filter((it) => !existing.has(it.external_id)).length;
+      parsed = items;
+      importBtn.disabled = nNew === 0;
+      status.append(h('p', {}, `${items.length} cases in file: ${nNew} new, ${items.length - nNew} already imported (will be skipped).`));
+    } catch (e) {
+      status.append(h('div', { class: 'error-box' }, `Could not read file: ${e.message}`));
+    }
+  });
+  importBtn.addEventListener('click', async () => {
+    importBtn.disabled = true;
+    try {
+      const r = await api.importWritingCases(parsed);
+      toast(`Imported ${r.inserted} cases (${r.skipped} skipped).`, 'ok');
+      rerender();
+    } catch (e) { toast(errText(e), 'error', 8000); importBtn.disabled = false; }
+  });
+
+  // auto
+  const perCase = h('input', { type: 'number', min: 1, max: 5, value: 1, style: { width: '4em' } });
+  const batchSel = h('select', {}, h('option', { value: '' }, 'All cases'), batches.map((b) => h('option', { value: b }, `Batch ${b}`)));
+  const autoBtn = h('button', {
+    class: 'primary', type: 'button',
+    onclick: async () => {
+      autoBtn.disabled = true;
+      try {
+        const n = await api.autoAssignWriting(Number(perCase.value), batchSel.value);
+        toast(`Created ${n} new writing tasks.`, 'ok');
+        rerender();
+      } catch (e) { toast(errText(e), 'error', 8000); autoBtn.disabled = false; }
+    },
+  }, 'Assign');
+
+  // manual
+  const caseSel = h('select', {}, cases.map((c) => h('option', { value: c.id }, `${c.external_id} — ${c.title}`)));
+  const writerSel = h('select', {}, writers.map((p) => h('option', { value: p.id }, p.display_name || p.email)));
+
+  const preview = h('div', {});
+  const showCase = async (c) => {
+    const full = await api.getWritingCase(c.id);
+    preview.replaceChildren(h('div', { class: 'card report-preview' },
+      h('div', { class: 'row spread' }, h('h3', {}, full.title), h('button', { class: 'link', type: 'button', onclick: () => preview.replaceChildren() }, 'Close')),
+      h('div', { class: 'case case-static' }, renderMarkdown(full.case_md)),
+      full.template_md ? h('details', {}, h('summary', {}, 'Template'), h('pre', { class: 'code' }, full.template_md)) : null));
+    preview.scrollIntoView({ behavior: 'smooth' });
+  };
+
+  const unassigned = cases.filter((c) => !tasks.some((t) => t.case_id === c.id)).length;
+  const sorted = [...tasks].sort((x, y) => (caseById.get(x.case_id)?.external_id || '').localeCompare(caseById.get(y.case_id)?.external_id || ''));
+  body.append(
+    h('p', { class: 'muted' }, 'Dietitians write reports from case information. A submitted report becomes a report of type "dietitian" (author = the writer) in the Reports tab, and goes to blind review through Assignments like any other report; its writer is never assigned to review it.'),
+    h('div', { class: 'card' },
+      h('h2', {}, 'Import cases'),
+      h('p', { class: 'muted' }, 'A JSON array or JSON Lines file. Cases whose external_id already exists are skipped. tools/nutriorion_to_reports.py writes this file (writing_cases.jsonl).'),
+      h('details', {}, h('summary', {}, 'File format'), h('pre', { class: 'code' }, CASE_FORMAT)),
+      h('div', { class: 'row' }, fileIn, importBtn), status),
+    h('div', { class: 'card' },
+      h('h2', {}, 'Automatic assignment'),
+      h('p', { class: 'muted' }, `Tops up every case to the chosen number of writers, fewest tasks first; skips paused accounts. ${unassigned} case(s) have no writer yet; ${writers.length} active dietitians.`),
+      h('div', { class: 'row' }, h('label', {}, 'Writers per case ', perCase), h('label', {}, 'Cases ', batchSel), autoBtn)),
+    h('div', { class: 'card' },
+      h('h2', {}, 'Assign one case by hand'),
+      h('div', { class: 'row' }, caseSel, writerSel, h('button', {
+        type: 'button',
+        onclick: async () => {
+          try { await api.assignWriting(caseSel.value, writerSel.value, ctx.user.id); toast('Assigned.', 'ok'); rerender(); } catch (e) { toast(/duplicate/.test(e.message) ? 'That dietitian already has this case.' : errText(e), 'error'); }
+        },
+      }, 'Assign'))),
+    preview,
+    h('h2', {}, `Writing tasks (${tasks.length})`),
+    table(['Case', 'Writer', 'Status', 'Updated', 'Active time', ''],
+      sorted.map((t) => {
+        const c = caseById.get(t.case_id); const p = profById.get(t.writer_id);
+        return h('tr', {},
+          h('td', {}, c?.title, h('div', { class: 'muted small mono' }, c?.external_id)),
+          h('td', {}, p?.display_name || p?.email),
+          h('td', {}, statusBadge(t.status)),
+          h('td', { class: 'muted small' }, fmtDate(t.submitted_at || (t.status !== 'assigned' ? t.updated_at : t.assigned_at))),
+          h('td', { class: 'small' }, t.status === 'assigned' ? '' : fmtMinutes(t.active_seconds)),
+          h('td', { class: 'right' },
+            h('a', { href: `#write-${t.id}` }, 'View'), ' ',
+            t.status === 'submitted' ? h('button', {
+              class: 'link', type: 'button',
+              onclick: async () => {
+                if (!(await ask('Reopen this report so the dietitian can change it? The report made from it is withdrawn from review (only possible while no review of it has started). The submitted text is kept in the history.', { okLabel: 'Reopen' }))) return;
+                try { await api.reopenWriting(t.id); rerender(); } catch (e) { toast(errText(e), 'error', 8000); }
+              },
+            }, 'Reopen') : h('button', {
+              class: 'link danger', type: 'button',
+              onclick: async () => {
+                const warn = t.status === 'in_progress' ? ' The dietitian has started writing; the draft will be deleted.' : '';
+                if (!(await ask(`Remove this writing task?${warn}`, { okLabel: 'Remove', danger: true }))) return;
+                try { await api.deleteWritingTask(t.id); rerender(); } catch (e) { toast(errText(e), 'error'); }
+              },
+            }, 'Remove')));
+      })),
+    h('h2', {}, `Cases (${cases.length})`),
+    table(['External id', 'Title', 'Batch', 'Writers', ''],
+      cases.map((c) => {
+        const mine = tasks.filter((t) => t.case_id === c.id);
+        return h('tr', {},
+          h('td', { class: 'mono small' }, c.external_id),
+          h('td', {}, c.title),
+          h('td', {}, c.batch || ''),
+          h('td', {}, `${mine.filter((t) => t.status === 'submitted').length} / ${mine.length} submitted`),
+          h('td', { class: 'right' }, h('button', { class: 'link', type: 'button', onclick: () => showCase(c) }, 'Preview')));
+      })));
 }
 
 // ------------------------------------------------------------------ rubrics

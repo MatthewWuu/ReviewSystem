@@ -8,7 +8,7 @@ import {
   missingRequired, isVisible, pruneAnswers, validateDefinition, formatAnswer, scaleValues,
 } from '../web/js/rubric.js';
 import { csvCell, toCSV, reviewsWide, reviewsLong } from '../web/js/export.js';
-import { parseReportFile } from '../web/js/reports.js';
+import { parseReportFile, parseCaseFile } from '../web/js/reports.js';
 
 const root = new URL('..', import.meta.url);
 const def = {
@@ -128,4 +128,35 @@ test('report upload parsing', () => {
     assert.ok(bad.errs.some((e) => pat.test(e)), `expected ${pat}: ${bad.errs.join(' | ')}`);
   }
   assert.throws(() => parseReportFile('{"external_id":"a"}\nnot json'), /Line 2/);
+});
+
+test('case files for dietitian writing: generated file parses, problems reported', () => {
+  const real = readFileSync(new URL('../examples/nhanes_demo/writing_cases.jsonl', import.meta.url), 'utf8');
+  const ok = parseCaseFile(real);
+  assert.deepEqual(ok.errs, []);
+  assert.equal(ok.items.length, 3);
+  assert.ok(ok.items.every((c) => c.template_md.startsWith('## Priorities')));
+  const bad = parseCaseFile(JSON.stringify([
+    { external_id: 'a', title: 't' },
+    { external_id: 'a', title: 't', case_md: 'c', template_md: 3 },
+    { external_id: 'b', title: 't', case_md: 'c', body_md: 'x' },
+  ]));
+  assert.equal(bad.errs.length, 4, bad.errs.join('\n'));
+  assert.match(bad.errs.join('\n'), /missing "case_md"/);
+  assert.match(bad.errs.join('\n'), /duplicate external_id/);
+  assert.match(bad.errs.join('\n'), /template_md/);
+  assert.match(bad.errs.join('\n'), /looks like a report file/);
+});
+
+test('real NutriOrion reports file parses and hides its source in ids and titles', () => {
+  const real = readFileSync(new URL('../examples/nhanes_demo/reports.jsonl', import.meta.url), 'utf8');
+  const { items, errs } = parseReportFile(real);
+  assert.deepEqual(errs, []);
+  assert.equal(items.length, 8);
+  for (const it of items) {
+    assert.match(it.title, /^Case \d{3}$/);
+    assert.match(it.external_id, /^nhanes_\d+_[0-9a-f]{6}$/);
+    assert.doesNotMatch(it.body_md + it.case_md, /NutriOrion|generated|language model/i);
+    assert.match(it.body_md, /^## Priorities/);
+  }
 });

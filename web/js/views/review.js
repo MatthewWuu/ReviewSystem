@@ -200,7 +200,7 @@ export async function reviewView(main, ctx, id) {
     : !isOwner ? h('div', { class: 'banner' }, `Read-only view of ${a.reviewer?.display_name || a.reviewer?.email || 'a reviewer'}'s review.`) : null;
 
   const rubricPane = h('section', { class: 'rubric-pane', 'aria-label': 'Review form' },
-    h('div', { class: 'rubric-head' }, h('a', { href: '#home' }, '← My reviews'), statusBadge(a.status), saveState),
+    h('div', { class: 'rubric-head' }, h('a', { href: '#home' }, '← My tasks'), statusBadge(a.status), saveState),
     banner,
     def.title ? h('h2', {}, def.title) : null,
     formEl,

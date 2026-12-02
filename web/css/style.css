@@ -136,6 +136,19 @@ main.review-layout { max-width: 1500px; display: grid; grid-template-columns: mi
 .report-body mark, .md mark { background: var(--mark); color: inherit; border-radius: 2px; }
 .case { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: .4rem .9rem; margin-bottom: 1rem; }
 .case summary { cursor: pointer; font-weight: 600; }
+.case-static { padding: .2rem .9rem; }
+.md table { display: block; max-width: 100%; overflow-x: auto; }
+
+/* writing page */
+.tab-row { display: flex; gap: 0; margin: .6rem 0 .4rem; }
+.tab-btn { border-radius: 0; }
+.tab-btn:first-child { border-radius: 6px 0 0 6px; }
+.tab-btn:last-child { border-radius: 0 6px 6px 0; margin-left: -1px; }
+.tab-btn.active { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+.writer-editor { width: 100%; min-height: 55vh; resize: vertical; font-size: .88rem; line-height: 1.5; tab-size: 2; }
+.writer-preview { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: .6rem 1rem; min-height: 55vh; }
+.writer-help { margin: .5rem 0; }
+.writer-help ul { margin: .3rem 0; padding-left: 1.2rem; }
 .sel-comment { position: absolute; z-index: 20; font-size: .85rem; padding: .3rem .7rem; box-shadow: 0 2px 8px rgba(0,0,0,.2); }
 
 .rubric-section { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: .6rem 1rem 1rem; margin: 0 0 1rem; }

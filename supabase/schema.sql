@@ -10,6 +10,10 @@
 --   assignments     one row per (report, reviewer): status, answers, timing
 --   comments        reviewer comments anchored to quoted text in a report
 --   review_history  snapshot of every submission (kept when a review is reopened)
+--   writing_cases   cases (patient information) that dietitians write reports for
+--   writing_tasks   one row per (case, dietitian writer): draft, status, timing; a
+--                   submitted task becomes a report (source dietitian) for blind review
+--   writing_history snapshot of every submitted report text
 --
 -- Access is enforced by row-level security: reviewers see only their own
 -- assignments and the reports assigned to them; admins see everything.
@@ -108,6 +112,43 @@ create table if not exists public.review_history (
   comments        jsonb not null default '[]'::jsonb,
   active_seconds  integer,
   submitted_at    timestamptz not null default now()
+);
+
+create table if not exists public.writing_cases (
+  id          uuid primary key default gen_random_uuid(),
+  external_id text not null unique,
+  title       text not null,
+  case_md     text not null,
+  template_md text,           -- starting text of the writer's editor (the shared report template)
+  batch       text,
+  meta        jsonb not null default '{}'::jsonb,   -- notes for the study team (writers of the case can read it)
+  created_at  timestamptz not null default now()
+);
+
+create table if not exists public.writing_tasks (
+  id             uuid primary key default gen_random_uuid(),
+  case_id        uuid not null references public.writing_cases(id) on delete cascade,
+  writer_id      uuid not null references public.profiles(id) on delete restrict,
+  status         public.assignment_status not null default 'assigned',
+  body_md        text check (char_length(body_md) <= 100000),
+  active_seconds integer not null default 0,
+  assigned_by    uuid references public.profiles(id),
+  assigned_at    timestamptz not null default now(),
+  started_at     timestamptz,
+  updated_at     timestamptz not null default now(),
+  submitted_at   timestamptz,
+  report_id      uuid references public.reports(id) on delete set null,  -- the report made at submission
+  unique (case_id, writer_id)
+);
+create index if not exists writing_tasks_writer on public.writing_tasks (writer_id);
+
+create table if not exists public.writing_history (
+  id             bigint generated always as identity primary key,
+  task_id        uuid not null references public.writing_tasks(id) on delete cascade,
+  body_md        text not null,
+  active_seconds integer,
+  report_id      uuid,
+  submitted_at   timestamptz not null default now()
 );
 
 -- ---------------------------------------------------------------- helpers
@@ -233,6 +274,35 @@ drop trigger if exists assignments_protect on public.assignments;
 create trigger assignments_protect before update on public.assignments
   for each row execute function public.protect_assignment();
 
+-- A case that a writer has started cannot change its text.
+create or replace function public.protect_used_case() returns trigger
+language plpgsql as $$
+begin
+  if (new.case_md is distinct from old.case_md or new.template_md is distinct from old.template_md)
+     and exists (select 1 from public.writing_tasks where case_id = old.id and status <> 'assigned') then
+    raise exception 'NUTRIREVIEW: case % already has a report being written; import it under a new external_id',
+      old.external_id;
+  end if;
+  return new;
+end;
+$$;
+drop trigger if exists writing_cases_protect on public.writing_cases;
+create trigger writing_cases_protect before update on public.writing_cases
+  for each row execute function public.protect_used_case();
+
+create or replace function public.protect_writing_task() returns trigger
+language plpgsql as $$
+begin
+  if new.case_id is distinct from old.case_id or new.writer_id is distinct from old.writer_id then
+    raise exception 'NUTRIREVIEW: case and writer of a writing task are fixed; delete and reassign';
+  end if;
+  return new;
+end;
+$$;
+drop trigger if exists writing_tasks_protect on public.writing_tasks;
+create trigger writing_tasks_protect before update on public.writing_tasks
+  for each row execute function public.protect_writing_task();
+
 -- ---------------------------------------------------------------- reviewer actions
 create or replace function public.save_review(
   p_assignment uuid, p_answers jsonb, p_overall_comment text, p_add_seconds integer default 0)
@@ -296,7 +366,145 @@ begin
 end;
 $$;
 
+-- ---------------------------------------------------------------- writer actions
+-- A dietitian writes a report for a case. Saving keeps a draft; submitting turns
+-- the text into a report (source dietitian, author = writer) that enters blind
+-- review like any other report, and locks the task.
+create or replace function public.save_writing(p_task uuid, p_body text, p_add_seconds integer default 0)
+returns timestamptz
+language plpgsql security definer set search_path = public as $$
+declare
+  t public.writing_tasks%rowtype;
+begin
+  select * into t from public.writing_tasks where id = p_task for update;
+  if not found or t.writer_id is distinct from auth.uid() then
+    raise exception 'NUTRIREVIEW: not your writing task';
+  end if;
+  if t.status = 'submitted' then
+    raise exception 'NUTRIREVIEW: this report has already been submitted';
+  end if;
+  if char_length(coalesce(p_body, '')) > 100000 then
+    raise exception 'NUTRIREVIEW: the report is too long (100,000 characters at most)';
+  end if;
+  update public.writing_tasks set
+    body_md        = p_body,
+    active_seconds = active_seconds + greatest(0, least(coalesce(p_add_seconds, 0), 3600)),
+    status         = 'in_progress',
+    started_at     = coalesce(started_at, now()),
+    updated_at     = now()
+  where id = p_task;
+  return now();
+end;
+$$;
+
+create or replace function public.submit_writing(p_task uuid)
+returns uuid
+language plpgsql security definer set search_path = public as $$
+declare
+  t public.writing_tasks%rowtype;
+  c public.writing_cases%rowtype;
+  w public.profiles%rowtype;
+  body text;
+  rid uuid;
+begin
+  select * into t from public.writing_tasks where id = p_task for update;
+  if not found or t.writer_id is distinct from auth.uid() then
+    raise exception 'NUTRIREVIEW: not your writing task';
+  end if;
+  if t.status = 'submitted' then
+    raise exception 'NUTRIREVIEW: this report has already been submitted';
+  end if;
+  select * into c from public.writing_cases where id = t.case_id;
+  select * into w from public.profiles where id = t.writer_id;
+  body := btrim(coalesce(t.body_md, ''));
+  if c.template_md is not null and body = btrim(c.template_md) then
+    raise exception 'NUTRIREVIEW: the report is still the empty template';
+  end if;
+  if char_length(body) < 200 then
+    raise exception 'NUTRIREVIEW: the report is too short (at least 200 characters)';
+  end if;
+  -- the external id looks like those of imported reports, so it says nothing about the source
+  insert into public.reports (external_id, title, case_md, body_md, batch)
+  values (c.external_id || '_' || substr(md5(t.id::text || clock_timestamp()::text), 1, 6),
+          c.title, c.case_md, body, c.batch)
+  returning id into rid;
+  insert into public.report_sources (report_id, source_type, source_label, author_email, meta)
+  values (rid, 'dietitian', coalesce(w.display_name, w.email), w.email,
+          jsonb_build_object('writing_task_id', t.id, 'case_external_id', c.external_id,
+                             'active_seconds', t.active_seconds));
+  update public.writing_tasks
+     set status = 'submitted', submitted_at = now(), updated_at = now(),
+         started_at = coalesce(started_at, now()), body_md = body, report_id = rid
+   where id = p_task;
+  insert into public.writing_history (task_id, body_md, active_seconds, report_id)
+  values (t.id, body, t.active_seconds, rid);
+  return rid;
+end;
+$$;
+
 -- ---------------------------------------------------------------- admin actions
+-- Reopen a submitted writing task. The report made from it is withdrawn (with any
+-- review assignments nobody has started); refused once a review of it has started.
+create or replace function public.reopen_writing(p_task uuid)
+returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  t public.writing_tasks%rowtype;
+begin
+  if not public.is_admin() then raise exception 'NUTRIREVIEW: admins only'; end if;
+  select * into t from public.writing_tasks where id = p_task for update;
+  if not found or t.status <> 'submitted' then
+    raise exception 'NUTRIREVIEW: writing task is not submitted';
+  end if;
+  if t.report_id is not null then
+    if exists (select 1 from public.assignments where report_id = t.report_id and status <> 'assigned') then
+      raise exception 'NUTRIREVIEW: the report from this task is already being reviewed; it cannot be withdrawn';
+    end if;
+    update public.writing_tasks set report_id = null where id = p_task;
+    delete from public.reports where id = t.report_id;
+  end if;
+  update public.writing_tasks
+     set status = 'in_progress', submitted_at = null, updated_at = now()
+   where id = p_task;
+end;
+$$;
+
+-- Give every case (optionally one batch) p_per_case writers: fewest writing tasks
+-- first, then random. Returns the number of new tasks.
+create or replace function public.auto_assign_writing(p_per_case integer default 1, p_batch text default null)
+returns integer
+language plpgsql security definer set search_path = public as $$
+declare
+  c record;
+  w uuid;
+  need integer;
+  n integer := 0;
+begin
+  if not public.is_admin() then raise exception 'NUTRIREVIEW: admins only'; end if;
+  if p_per_case < 1 or p_per_case > 10 then raise exception 'NUTRIREVIEW: p_per_case out of range'; end if;
+  for c in
+    select id from public.writing_cases
+    where p_batch is null or batch = p_batch
+    order by random()
+  loop
+    need := p_per_case - (select count(*) from public.writing_tasks where case_id = c.id);
+    while need > 0 loop
+      select p.id into w
+      from public.profiles p
+      where p.role = 'reviewer' and p.active
+        and not exists (select 1 from public.writing_tasks x where x.case_id = c.id and x.writer_id = p.id)
+      order by (select count(*) from public.writing_tasks x where x.writer_id = p.id), random()
+      limit 1;
+      exit when w is null;
+      insert into public.writing_tasks (case_id, writer_id, assigned_by) values (c.id, w, auth.uid());
+      n := n + 1;
+      need := need - 1;
+    end loop;
+  end loop;
+  return n;
+end;
+$$;
+
 create or replace function public.reopen_review(p_assignment uuid)
 returns void
 language plpgsql security definer set search_path = public as $$
@@ -479,6 +687,41 @@ create policy own_open_delete on public.comments for delete to authenticated
 drop policy if exists admin_read on public.review_history;
 create policy admin_read on public.review_history for select to authenticated using (public.is_admin());
 
+-- Writers read the cases they are writing for and their own tasks; they write only
+-- through save_writing / submit_writing.
+alter table public.writing_cases   enable row level security;
+alter table public.writing_tasks   enable row level security;
+alter table public.writing_history enable row level security;
+
+drop policy if exists writer_or_admin_read on public.writing_cases;
+create policy writer_or_admin_read on public.writing_cases for select to authenticated
+  using (public.is_admin() or exists (
+    select 1 from public.writing_tasks t where t.case_id = writing_cases.id and t.writer_id = auth.uid()));
+drop policy if exists admin_insert on public.writing_cases;
+create policy admin_insert on public.writing_cases for insert to authenticated with check (public.is_admin());
+drop policy if exists admin_update on public.writing_cases;
+create policy admin_update on public.writing_cases for update to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+drop policy if exists admin_delete on public.writing_cases;
+create policy admin_delete on public.writing_cases for delete to authenticated
+  using (public.is_admin() and not exists (
+    select 1 from public.writing_tasks t where t.case_id = writing_cases.id and t.status = 'submitted'));
+
+drop policy if exists own_or_admin_read on public.writing_tasks;
+create policy own_or_admin_read on public.writing_tasks for select to authenticated
+  using (writer_id = auth.uid() or public.is_admin());
+drop policy if exists admin_insert on public.writing_tasks;
+create policy admin_insert on public.writing_tasks for insert to authenticated with check (public.is_admin());
+drop policy if exists admin_update on public.writing_tasks;
+create policy admin_update on public.writing_tasks for update to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+drop policy if exists admin_delete on public.writing_tasks;
+create policy admin_delete on public.writing_tasks for delete to authenticated
+  using (public.is_admin() and status <> 'submitted');
+
+drop policy if exists admin_read on public.writing_history;
+create policy admin_read on public.writing_history for select to authenticated using (public.is_admin());
+
 -- ---------------------------------------------------------------- privileges
 -- RLS above is the gatekeeper; these grants only expose the tables to signed-in users.
 revoke all on all tables in schema public from anon;
@@ -486,14 +729,17 @@ revoke execute on all functions in schema public from anon, public;
 grant usage on schema public to authenticated;
 grant select, insert, update, delete on
   public.allowed_users, public.profiles, public.rubrics, public.reports,
-  public.report_sources, public.assignments, public.comments
+  public.report_sources, public.assignments, public.comments,
+  public.writing_cases, public.writing_tasks
   to authenticated;
-grant select on public.review_history, public.review_export to authenticated;
-revoke insert, update, delete on public.review_history from authenticated;
+grant select on public.review_history, public.review_export, public.writing_history to authenticated;
+revoke insert, update, delete on public.review_history, public.writing_history from authenticated;
 grant execute on function
   public.is_admin(), public.answer_is_empty(jsonb), public.question_visible(jsonb, jsonb),
   public.missing_required(jsonb, jsonb),
   public.save_review(uuid, jsonb, text, integer), public.submit_review(uuid),
-  public.reopen_review(uuid), public.auto_assign(uuid, integer, text)
+  public.reopen_review(uuid), public.auto_assign(uuid, integer, text),
+  public.save_writing(uuid, text, integer), public.submit_writing(uuid),
+  public.reopen_writing(uuid), public.auto_assign_writing(integer, text)
   to authenticated;
 -- the auth service inserts into auth.users as supabase_auth_admin; the trigger is security definer.

@@ -4,11 +4,19 @@
 
 - **营养师**：用邀请码自助注册、登录，只看到分配给自己的报告。左边读报告，右边填评分问卷。可以选中报告里的一段文字写评论，草稿自动保存，提交后锁定。
 - **管理员**：上传报告；邀请营养师；自动或手动分配（每份报告 N 人审）；看进度；管理问卷版本；导出 CSV/JSON。
+- **营养师写报告**：管理员上传病例信息并分给营养师。营养师在左边看病例，在右边按统一模板写报告（Markdown，可切换预览），草稿自动保存。提交后这份报告自动进入报告库，来源记为"营养师"，作者是本人，之后和 AI 报告一起盲审。
 - **盲审**：报告来源（AI 模型或营养师作者）存在单独的表里，只有管理员能读，营养师看不到。营养师写的报告不会分给作者本人。
 
 ## 演示模式
 
-`web/demo.html` 是不连后端的演示版：内置 8 份虚构病例（其中 3 份 AI 报告故意留了错误，2 份标为营养师撰写）、1 个管理员和 5 个营养师账号，点一下就能以任一身份登录。所有操作只保存在当前浏览器里，页面顶部的 "Reset demo" 可以恢复初始状态。适合在问卷定稿前给合作者和营养师试用。
+`web/demo.html` 是不连后端的演示版，有 1 个管理员和 5 个营养师账号，点一下就能以任一身份登录。
+
+- **病例**：真实的 NHANES 2009–2012 参与者（公开数据），配我们之前 NutriOrion 研究里给营养师标注过的报告（2025-11 那一轮），共 8 份。另有 3 个病例留给营养师写报告：Dietitian D 和 E 各一个，第三个等管理员在 Writing 页分配。
+- **审阅记录**：账号和预置的审阅、评论是编的。其中 5 份报告的评论指出了报告里真实存在的问题，例如服用华法林的病人被建议多吃绿叶菜。
+- **保存**：所有操作只存在当前浏览器里，页面顶部的 "Reset demo" 可以恢复初始状态。
+- **用途**：适合在问卷定稿前给合作者和营养师试用。
+
+演示数据由 `tools/nutriorion_to_reports.py` 生成，输出在 `examples/nhanes_demo/`，`web/js/demo/real_cases.js` 是它的副本。
 
 ## 架构
 
@@ -33,6 +41,9 @@ dev/        本地测试：Postgres 上的权限测试、jsdom 上的页面测�
 | `assignments` | 一行 = 一位营养师审一份报告；答案、状态、有效用时 | 本人、管理员 |
 | `comments` | 针对某段文字的评论（含被引用原文） | 本人、管理员 |
 | `review_history` | 每次提交的快照（重新打开后也保留旧版本） | 管理员 |
+| `writing_cases` | 给营养师写报告用的病例信息和报告模板 | 被分到的营养师、管理员 |
+| `writing_tasks` | 一行 = 一位营养师写一个病例；草稿、状态、有效用时、生成的报告 | 本人、管理员 |
+| `writing_history` | 每次提交的报告原文快照 | 管理员 |
 
 几个保护规则：
 - 已经有人作答的问卷不能修改，要改就另存一个新版本；还没开始的分配可以一键切换到新版本。
@@ -79,6 +90,33 @@ dev/        本地测试：Postgres 上的权限测试、jsdom 上的页面测�
    - 评论 CSV
    - 完整 JSON：含问卷定义和每次提交的历史快照，用于归档
 
+7. **营养师写报告**（Admin → Writing）：
+   - **上传病例**：JSON 数组或 JSON Lines，每条有 `external_id`、`title`、`case_md`，可选 `template_md`（编辑框的初始文字）和 `batch`。可以用下面的 `tools/nutriorion_to_reports.py` 生成。
+   - **分配**：自动分配会把每个病例分给 N 位营养师（默认 1），任务最少的人优先；也可以手动分配单个病例。
+   - **提交后**：营养师提交后，报告自动出现在 Reports 页，来源是 `dietitian · 姓名`，然后在 Assignments 里照常分配审阅，作者不会审到自己的报告。报告的标题沿用病例标题（如 "Case 004"），编号来自同一套随机编号，所以从编号看不出来源。
+   - **模板**：模板要和 AI 报告用同一套标题和表格，否则审阅人能从格式认出来源。`nutriorion_to_reports.py` 生成的 AI 报告和写作模板是同一套：Priorities / Recommendations（Continue、Replace、Add 三张表）/ Summary for the patient。
+   - **改稿**：管理员可以"Reopen"已提交的写作任务。生成的报告会撤回，前提是还没有人开始审它；提交过的原文都留在历史里。
+   - **提醒营养师**：不要在报告里署名，也不要写资质或单位。管理员在 Writing → View 里能看到原文，提交后发现署名就 Reopen 让对方删掉。
+
+## 从 NutriOrion 结果生成报告和病例
+
+`tools/nutriorion_to_reports.py` 把 NHANES 病历和 NutriOrion 报告转成上传文件：
+
+- **病例信息**：人口学信息、体检和化验、用药、前一天的 24 小时膳食回顾。
+- **报告**：Priorities，Continue / Replace / Add 三张表，给病人的总结。
+- **病例编号**：AI 报告和写作病例一起随机编号，`external_id` 带不透明的后缀，审阅人看不出来源。
+
+```bash
+srun -p h200hour --mem=4G -c 2 -t 00:10:00 python3 tools/nutriorion_to_reports.py \
+  --records ../FIM-Agent/camera_ready/data/nhanes_patient_records.json \
+  --reports ../FIM-Agent/data/pdf/reports/pdf_with_results.json \
+  --review-ids 54273 53775 --write-ids 62019 --batch pilot --out out/pilot
+```
+
+- **输出**：`reports.jsonl` 在 Reports 页上传；`writing_cases.jsonl` 在 Writing 页上传。
+- **`--reports` 的两种输入**：可以是 2025-11 标注轮的 PDF 报告列表，也可以是一个放 `result_<SEQN>.json` 的文件夹，例如 `camera_ready/results/rebuttal/nutriorion_gpt41`。
+- **收入字段**：CIKM 病历里的 `income_to_poverty_ratio` 实际上是 NHANES 的家庭年收入分档代码 INDHHIN2，取值 1–15 和 77，不是收入贫困比。脚本按收入分档显示，比如 "$20,000–24,999"。
+
 ## PDF 报告转换
 
 报告是 PDF 的（例如营养师手写的方案），上传前先用 `tools/pdf_to_reports.py` 转成文字。这样营养师可以选中任意一句话评论，PDF 报告和 AI 报告也用同一套样式显示，不会因为版式暴露来源。
@@ -114,4 +152,4 @@ srun -p h200hour --mem=4G -c 2 -t 00:15:00 bash dev/run_js_tests.sh
 
 - 正式问卷：等定稿后在 Admin → Rubrics 里新建版本即可，不用改代码。
 - 一致性统计（Krippendorff's α 等）：导出后在分析脚本里算。
-- 营养师自己写报告的上传入口：目前由管理员统一上传。
+- 营养师在网站外写好的报告（Word / PDF）：先用 `tools/pdf_to_reports.py` 转成文字，再由管理员上传。

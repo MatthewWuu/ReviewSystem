@@ -3,12 +3,14 @@
 // embedded in a viewer that only passes simple fragments:
 //   #home              my reviews
 //   #review-<id>       one review
+//   #write-<id>        one report to write
 //   #admin-<tab>       admin console (admins only)
 import * as api from './api.js';
 import { h, toast, errText, ask } from './util.js';
 import { loginView, setPasswordView } from './views/login.js';
 import { homeView } from './views/home.js';
 import { reviewView } from './views/review.js';
+import { writeView } from './views/write.js';
 import { adminView } from './views/admin.js';
 
 const cfg = window.NUTRIREVIEW_CONFIG || {};
@@ -33,7 +35,7 @@ function header() {
         },
       }, 'Reset demo') : null),
     p ? h('nav', {},
-      h('a', { href: '#home' }, 'My reviews'),
+      h('a', { href: '#home' }, 'My tasks'),
       p.role === 'admin' ? h('a', { href: '#admin-overview' }, 'Admin') : null,
       h('span', { class: 'who' }, p.display_name || p.email),
       h('button', { class: 'link', onclick: async () => { await api.signOut(); location.hash = '#home'; } }, 'Sign out'))
@@ -75,6 +77,8 @@ async function route() {
     let m;
     if ((m = hash.match(/^#review-([0-9a-f-]{36})$/))) {
       ctx.cleanup = await reviewView(main, ctx, m[1]);
+    } else if ((m = hash.match(/^#write-([0-9a-f-]{36})$/))) {
+      ctx.cleanup = await writeView(main, ctx, m[1]);
     } else if ((m = hash.match(/^#admin(?:-(\w+))?$/))) {
       if (ctx.profile.role !== 'admin') { location.hash = '#home'; return; }
       await adminView(main, ctx, m[1] || 'overview');

@@ -62,7 +62,7 @@ export function loginView() {
 function demoCard() {
   return h('section', { class: 'card demo-card' },
     h('h1', {}, 'Try the review site'),
-    h('p', {}, 'This demo uses made-up cases and accounts. Pick a role to sign in. What you do stays in this browser; ',
+    h('p', {}, 'The cases are real NHANES participants (public-use data) with reports from our earlier NutriOrion study; the accounts and their reviews are made up. Pick a role to sign in. What you do stays in this browser; ',
       'use "Reset demo" at the top to start over.'),
     h('div', { class: 'demo-accounts' }, api.demoAccounts().map((a) => h('button', {
       type: 'button', class: a.role === 'admin' ? 'demo-account admin' : 'demo-account',

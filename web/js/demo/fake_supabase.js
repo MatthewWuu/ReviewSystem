@@ -23,14 +23,18 @@ const RELS = {
     profiles: ['reviewer_id', 'id', 'one'],
   },
   reports: { report_sources: ['id', 'report_id', 'one'] },
+  writing_tasks: {
+    writing_cases: ['case_id', 'id', 'one'],
+    profiles: ['writer_id', 'id', 'one'],
+  },
 };
+const TABLES = ['profiles', 'allowed_users', 'rubrics', 'reports', 'report_sources', 'assignments', 'comments',
+  'review_history', 'writing_cases', 'writing_tasks', 'writing_history'];
+const MIN_WRITING_CHARS = 200; // as in submit_writing() in schema.sql
 
 export class FakeSupabase {
   constructor() {
-    this.db = {
-      profiles: [], allowed_users: [], rubrics: [], reports: [], report_sources: [],
-      assignments: [], comments: [], review_history: [],
-    };
+    this.db = Object.fromEntries(TABLES.map((t) => [t, []]));
     this.users = []; // {id, email, password}
     this.session = null;
     this.listeners = [];
@@ -74,7 +78,8 @@ export class FakeSupabase {
   snapshot() { return { db: this.db, users: this.users, session: this.session, seq: getSeq() }; }
 
   restore(s) {
-    this.db = s.db; this.users = s.users; this.session = s.session; setSeq(s.seq || 0);
+    this.db = { ...Object.fromEntries(TABLES.map((t) => [t, []])), ...s.db };
+    this.users = s.users; this.session = s.session; setSeq(s.seq || 0);
   }
 
   addUser(email, password, role = 'reviewer', name = null) {
@@ -143,6 +148,73 @@ export class FakeSupabase {
     return n;
   }
 
+  rpc_save_writing({ p_task, p_body, p_add_seconds }) {
+    const t = this.db.writing_tasks.find((x) => x.id === p_task);
+    if (!t || t.writer_id !== this.me()) throw new Error('NUTRIREVIEW: not your writing task');
+    if (t.status === 'submitted') throw new Error('NUTRIREVIEW: this report has already been submitted');
+    if ((p_body || '').length > 100000) throw new Error('NUTRIREVIEW: the report is too long (100,000 characters at most)');
+    Object.assign(t, {
+      body_md: p_body, status: 'in_progress',
+      active_seconds: t.active_seconds + Math.max(0, Math.min(p_add_seconds || 0, 3600)),
+      started_at: t.started_at || now(), updated_at: now(),
+    });
+    return now();
+  }
+
+  // Mirrors submit_writing(): the text becomes a dietitian-written report.
+  rpc_submit_writing({ p_task }) {
+    const t = this.db.writing_tasks.find((x) => x.id === p_task);
+    if (!t || t.writer_id !== this.me()) throw new Error('NUTRIREVIEW: not your writing task');
+    if (t.status === 'submitted') throw new Error('NUTRIREVIEW: this report has already been submitted');
+    const c = this.db.writing_cases.find((x) => x.id === t.case_id);
+    const w = this.db.profiles.find((x) => x.id === t.writer_id);
+    const body = (t.body_md || '').trim();
+    if (c.template_md != null && body === c.template_md.trim()) throw new Error('NUTRIREVIEW: the report is still the empty template');
+    if (body.length < MIN_WRITING_CHARS) throw new Error(`NUTRIREVIEW: the report is too short (at least ${MIN_WRITING_CHARS} characters)`);
+    const suffix = (seq * 2654435761 >>> 0).toString(16).padStart(8, '0').slice(0, 6);
+    const rep = this.insertRow('reports', { external_id: `${c.external_id}_${suffix}`, title: c.title, case_md: c.case_md, body_md: body, batch: c.batch });
+    this.insertRow('report_sources', {
+      report_id: rep.id, source_type: 'dietitian', source_label: w.display_name || w.email, author_email: w.email,
+      meta: { writing_task_id: t.id, case_external_id: c.external_id, active_seconds: t.active_seconds },
+    });
+    Object.assign(t, { status: 'submitted', submitted_at: now(), updated_at: now(), started_at: t.started_at || now(), body_md: body, report_id: rep.id });
+    this.db.writing_history.push({ id: this.db.writing_history.length + 1, task_id: t.id, body_md: body, active_seconds: t.active_seconds, report_id: rep.id, submitted_at: now() });
+    return rep.id;
+  }
+
+  rpc_reopen_writing({ p_task }) {
+    const t = this.db.writing_tasks.find((x) => x.id === p_task);
+    if (!t || t.status !== 'submitted') throw new Error('NUTRIREVIEW: writing task is not submitted');
+    if (t.report_id) {
+      if (this.db.assignments.some((a) => a.report_id === t.report_id && a.status !== 'assigned')) {
+        throw new Error('NUTRIREVIEW: the report from this task is already being reviewed; it cannot be withdrawn');
+      }
+      const rid = t.report_id;
+      this.db.assignments = this.db.assignments.filter((a) => a.report_id !== rid);
+      this.db.report_sources = this.db.report_sources.filter((s) => s.report_id !== rid);
+      this.db.reports = this.db.reports.filter((r) => r.id !== rid);
+    }
+    Object.assign(t, { status: 'in_progress', submitted_at: null, updated_at: now(), report_id: null });
+    return null;
+  }
+
+  rpc_auto_assign_writing({ p_per_case, p_batch }) {
+    const writers = this.db.profiles.filter((p) => p.role === 'reviewer' && p.active);
+    const load = (id) => this.db.writing_tasks.filter((t) => t.writer_id === id).length;
+    let n = 0;
+    for (const c of this.db.writing_cases.filter((x) => !p_batch || x.batch === p_batch)) {
+      while (this.db.writing_tasks.filter((t) => t.case_id === c.id).length < p_per_case) {
+        const cand = writers
+          .filter((p) => !this.db.writing_tasks.some((t) => t.case_id === c.id && t.writer_id === p.id))
+          .sort((x, y) => load(x.id) - load(y.id))[0];
+        if (!cand) break;
+        this.insertRow('writing_tasks', { case_id: c.id, writer_id: cand.id });
+        n += 1;
+      }
+    }
+    return n;
+  }
+
   insertRow(table, row) {
     const defaults = {
       allowed_users: () => ({ invite_code: `code${seq}`, added_at: now(), claimed_at: null, role: 'reviewer' }),
@@ -154,8 +226,16 @@ export class FakeSupabase {
         assigned_at: now(), started_at: null, updated_at: now(), submitted_at: null,
       }),
       comments: () => ({ id: uid(), anchor: {}, created_at: now(), updated_at: now() }),
+      writing_cases: () => ({ id: uid(), template_md: null, batch: null, meta: {}, created_at: now() }),
+      writing_tasks: () => ({
+        id: uid(), status: 'assigned', body_md: null, active_seconds: 0, assigned_by: null,
+        assigned_at: now(), started_at: null, updated_at: now(), submitted_at: null, report_id: null,
+      }),
     };
     const full = { ...(defaults[table]?.() || {}), ...row };
+    if (table === 'writing_tasks' && this.db.writing_tasks.some((t) => t.case_id === full.case_id && t.writer_id === full.writer_id)) {
+      throw new Error('duplicate key value violates unique constraint "writing_tasks_case_id_writer_id_key"');
+    }
     if (table === 'assignments' && this.db.assignments.some((a) => a.report_id === full.report_id && a.reviewer_id === full.reviewer_id)) {
       throw new Error('duplicate key value violates unique constraint "assignments_report_id_reviewer_id_key"');
     }

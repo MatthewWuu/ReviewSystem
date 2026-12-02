@@ -3,7 +3,8 @@
 import { FakeSupabase } from './fake_supabase.js';
 import { seedDemo, DEMO_ACCOUNTS } from './seed.js';
 
-const KEY = 'nutrireview-demo-v1';
+// Bump the version when the example data changes, so old saved states are dropped.
+const KEY = 'nutrireview-demo-v2';
 
 export function createDemoClient() {
   const client = new FakeSupabase();

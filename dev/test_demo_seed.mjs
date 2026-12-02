@@ -41,3 +41,40 @@ test('demo seed is consistent', () => {
   }
   assert.equal(sb.session, null);
 });
+
+test('demo seed has real cases, writing tasks, and a working writing flow', () => {
+  const sb = new FakeSupabase();
+  seedDemo(sb);
+  const { db } = sb;
+  assert.equal(db.writing_cases.length, 3);
+  assert.equal(db.writing_tasks.length, 2);
+  assert.ok(db.reports.every((r) => /^nhanes_\d+_[0-9a-f]{6}$/.test(r.external_id)));
+  assert.ok(db.comments.length >= 2, 'reviewers flagged real problems');
+  const titles = [...db.reports, ...db.writing_cases].map((x) => x.title);
+  assert.equal(new Set(titles).size, titles.length, 'one neutral title per case');
+
+  const task = db.writing_tasks[0];
+  const writer = db.profiles.find((p) => p.id === task.writer_id);
+  sb.session = { user: { id: writer.id, email: writer.email } };
+  const c = db.writing_cases.find((x) => x.id === task.case_id);
+  assert.throws(() => sb.rpc_submit_writing({ p_task: task.id }), /too short|template/);
+  sb.rpc_save_writing({ p_task: task.id, p_body: c.template_md, p_add_seconds: 5 });
+  assert.throws(() => sb.rpc_submit_writing({ p_task: task.id }), /empty template/);
+  sb.rpc_save_writing({ p_task: task.id, p_body: `${c.template_md}\nCut back on salted crackers and canned soup; keep the fruit you eat now. `.repeat(3), p_add_seconds: 60 });
+  const rid = sb.rpc_submit_writing({ p_task: task.id });
+  const rep = db.reports.find((r) => r.id === rid);
+  const src = db.report_sources.find((s) => s.report_id === rid);
+  assert.equal(rep.title, c.title);
+  assert.equal(rep.case_md, c.case_md);
+  assert.match(rep.external_id, /^nhanes_\d+_[0-9a-f]{6}$/);
+  assert.equal(src.source_type, 'dietitian');
+  assert.equal(src.author_email, writer.email);
+  sb.rpc_auto_assign({ p_rubric_id: db.rubrics[0].id, p_per_report: 2, p_batch: null });
+  const revs = db.assignments.filter((a) => a.report_id === rid).map((a) => a.reviewer_id);
+  assert.equal(revs.length, 2);
+  assert.ok(!revs.includes(writer.id), 'writer never reviews own report');
+  sb.rpc_reopen_writing({ p_task: task.id });
+  assert.equal(task.status, 'in_progress');
+  assert.ok(!db.reports.some((r) => r.id === rid), 'reopen withdraws the report');
+  assert.ok(!db.assignments.some((a) => a.report_id === rid), 'and its unstarted reviews');
+});

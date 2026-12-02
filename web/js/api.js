@@ -115,7 +115,71 @@ export async function deleteComment(id) {
   return unwrap(await sb.from('comments').delete().eq('id', id));
 }
 
+// ------------------------------------------------------------ writer
+export async function myWritingTasks(userId) {
+  return unwrap(await sb.from('writing_tasks')
+    .select('id, status, assigned_at, updated_at, submitted_at, case:writing_cases(id, title, batch)')
+    .eq('writer_id', userId));
+}
+
+export async function getWritingTask(id) {
+  return unwrap(await sb.from('writing_tasks')
+    .select('*, case:writing_cases(*), writer:profiles!writing_tasks_writer_id_fkey(id, email, display_name)')
+    .eq('id', id).maybeSingle());
+}
+
+export async function saveWriting(id, body, addSeconds) {
+  return unwrap(await sb.rpc('save_writing', { p_task: id, p_body: body, p_add_seconds: addSeconds }));
+}
+
+export async function submitWriting(id) {
+  return unwrap(await sb.rpc('submit_writing', { p_task: id }));
+}
+
 // ------------------------------------------------------------ admin
+export async function listWritingCases() {
+  return unwrap(await sb.from('writing_cases').select('id, external_id, title, batch, created_at').order('external_id'));
+}
+
+export async function getWritingCase(id) {
+  return unwrap(await sb.from('writing_cases').select('*').eq('id', id).single());
+}
+
+// Like importReports: cases whose external_id already exists are skipped.
+export async function importWritingCases(items) {
+  const existing = new Set((unwrap(await sb.from('writing_cases').select('external_id'))).map((r) => r.external_id));
+  const fresh = items.filter((it) => !existing.has(it.external_id));
+  const skipped = items.length - fresh.length;
+  if (!fresh.length) return { inserted: 0, skipped };
+  const rows = unwrap(await sb.from('writing_cases').insert(fresh.map((it) => ({
+    external_id: it.external_id, title: it.title, case_md: it.case_md, template_md: it.template_md ?? null,
+    batch: it.batch || null, meta: it.meta || {},
+  }))).select('id'));
+  return { inserted: rows.length, skipped };
+}
+
+export async function listWritingTasks() {
+  return unwrap(await sb.from('writing_tasks')
+    .select('id, case_id, writer_id, status, assigned_at, started_at, updated_at, submitted_at, active_seconds, report_id')
+    .order('assigned_at'));
+}
+
+export async function assignWriting(caseId, writerId, adminId) {
+  return unwrap(await sb.from('writing_tasks').insert({ case_id: caseId, writer_id: writerId, assigned_by: adminId }));
+}
+
+export async function autoAssignWriting(perCase, batch) {
+  return unwrap(await sb.rpc('auto_assign_writing', { p_per_case: perCase, p_batch: batch || null }));
+}
+
+export async function deleteWritingTask(id) {
+  return unwrap(await sb.from('writing_tasks').delete().eq('id', id).select('id'));
+}
+
+export async function reopenWriting(id) {
+  return unwrap(await sb.rpc('reopen_writing', { p_task: id }));
+}
+
 export async function listProfiles() {
   return unwrap(await sb.from('profiles').select('*').order('created_at'));
 }
