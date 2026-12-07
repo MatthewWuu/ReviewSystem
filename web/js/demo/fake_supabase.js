@@ -3,6 +3,7 @@
 // security; the pages only ever ask for the signed-in user's own rows, and the
 // real access rules are tested in dev/test_schema.sql against Postgres.
 import { missingRequired } from '../rubric.js';
+import { cleanReportText } from '../reports.js';
 
 let seq = 0;
 const uid = () => {
@@ -168,8 +169,8 @@ export class FakeSupabase {
     if (t.status === 'submitted') throw new Error('NUTRIREVIEW: this report has already been submitted');
     const c = this.db.writing_cases.find((x) => x.id === t.case_id);
     const w = this.db.profiles.find((x) => x.id === t.writer_id);
-    const body = (t.body_md || '').trim();
-    if (c.template_md != null && body === c.template_md.trim()) throw new Error('NUTRIREVIEW: the report is still the empty template');
+    const body = cleanReportText(t.body_md);
+    if (c.template_md != null && body === cleanReportText(c.template_md)) throw new Error('NUTRIREVIEW: the report is still the empty template');
     if (body.length < MIN_WRITING_CHARS) throw new Error(`NUTRIREVIEW: the report is too short (at least ${MIN_WRITING_CHARS} characters)`);
     const suffix = (seq * 2654435761 >>> 0).toString(16).padStart(8, '0').slice(0, 6);
     const rep = this.insertRow('reports', { external_id: `${c.external_id}_${suffix}`, title: c.title, case_md: c.case_md, body_md: body, batch: c.batch });
@@ -198,15 +199,21 @@ export class FakeSupabase {
     return null;
   }
 
-  rpc_auto_assign_writing({ p_per_case, p_batch }) {
-    const writers = this.db.profiles.filter((p) => p.role === 'reviewer' && p.active);
+  // Mirrors auto_assign_writing(): chosen writers only; a patient's cases (same
+  // case_group) stay with one writer; then fewest tasks.
+  rpc_auto_assign_writing({ p_per_case, p_batch, p_writers }) {
+    const writers = this.db.profiles.filter((p) => p.role === 'reviewer' && p.active && (!p_writers || p_writers.includes(p.id)));
     const load = (id) => this.db.writing_tasks.filter((t) => t.writer_id === id).length;
+    const groupOf = (caseId) => this.db.writing_cases.find((x) => x.id === caseId)?.case_group;
+    const hasGroup = (pid, g) => g != null && this.db.writing_tasks.some((t) => t.writer_id === pid && groupOf(t.case_id) === g);
+    const key = (c) => `${c.case_group ?? c.id}\u0000${c.external_id}`;
     let n = 0;
-    for (const c of this.db.writing_cases.filter((x) => !p_batch || x.batch === p_batch)) {
+    const cases = this.db.writing_cases.filter((x) => !p_batch || x.batch === p_batch).sort((a, b) => key(a).localeCompare(key(b)));
+    for (const c of cases) {
       while (this.db.writing_tasks.filter((t) => t.case_id === c.id).length < p_per_case) {
         const cand = writers
           .filter((p) => !this.db.writing_tasks.some((t) => t.case_id === c.id && t.writer_id === p.id))
-          .sort((x, y) => load(x.id) - load(y.id))[0];
+          .sort((x, y) => (hasGroup(y.id, c.case_group) - hasGroup(x.id, c.case_group)) || (load(x.id) - load(y.id)))[0];
         if (!cand) break;
         this.insertRow('writing_tasks', { case_id: c.id, writer_id: cand.id });
         n += 1;
@@ -226,7 +233,7 @@ export class FakeSupabase {
         assigned_at: now(), started_at: null, updated_at: now(), submitted_at: null,
       }),
       comments: () => ({ id: uid(), anchor: {}, created_at: now(), updated_at: now() }),
-      writing_cases: () => ({ id: uid(), template_md: null, batch: null, meta: {}, created_at: now() }),
+      writing_cases: () => ({ id: uid(), template_md: null, batch: null, case_group: null, meta: {}, created_at: now() }),
       writing_tasks: () => ({
         id: uid(), status: 'assigned', body_md: null, active_seconds: 0, assigned_by: null,
         assigned_at: now(), started_at: null, updated_at: now(), submitted_at: null, report_id: null,

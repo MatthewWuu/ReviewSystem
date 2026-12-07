@@ -78,3 +78,18 @@ test('demo seed has real cases, writing tasks, and a working writing flow', () =
   assert.ok(!db.reports.some((r) => r.id === rid), 'reopen withdraws the report');
   assert.ok(!db.assignments.some((a) => a.report_id === rid), 'and its unstarted reviews');
 });
+
+test('writing assignment: a patient stays with one writer, only chosen writers get tasks', () => {
+  const sb = new FakeSupabase();
+  const w = ['a', 'b', 'c', 'd'].map((x) => sb.addUser(`${x}@t.org`, 'pw').id);
+  for (let p = 1; p <= 6; p += 1) {
+    for (const d of [1, 2]) sb.insertRow('writing_cases', { external_id: `NO-${p}_d${d}`, title: 't', case_md: 'c', case_group: `NO-${p}`, batch: 'pilot' });
+  }
+  const n = sb.rpc_auto_assign_writing({ p_per_case: 1, p_batch: 'pilot', p_writers: w.slice(0, 3) });
+  assert.equal(n, 12);
+  const { db } = sb;
+  const writerOf = (ext) => db.writing_tasks.find((t) => t.case_id === db.writing_cases.find((c) => c.external_id === ext).id).writer_id;
+  for (let p = 1; p <= 6; p += 1) assert.equal(writerOf(`NO-${p}_d1`), writerOf(`NO-${p}_d2`), `patient ${p} has one writer`);
+  const loads = w.map((id) => db.writing_tasks.filter((t) => t.writer_id === id).length);
+  assert.deepEqual(loads, [4, 4, 4, 0]);
+});

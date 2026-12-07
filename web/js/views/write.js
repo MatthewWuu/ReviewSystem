@@ -3,6 +3,7 @@
 // report that goes into blind review, and locks it.
 import * as api from '../api.js';
 import { h, renderMarkdown, toast, errText, fmtDate, statusBadge, ask } from '../util.js';
+import { cleanReportText } from '../reports.js';
 
 const AUTOSAVE_MS = 15000;
 const IDLE_MS = 120000;
@@ -27,7 +28,7 @@ export async function writeView(main, ctx, id) {
   let lastActivity = Date.now();
   const saveState = h('span', { class: 'save-state muted' }, readOnly ? '' : (t.body_md == null ? 'Not started' : 'All changes saved'));
   const counter = h('span', { class: 'muted small' });
-  const updateCounter = () => { counter.textContent = `${text.trim().length.toLocaleString()} characters`; };
+  const updateCounter = () => { counter.textContent = `${cleanReportText(text).length.toLocaleString()} characters`; };
 
   const markDirty = () => {
     if (readOnly) return;
@@ -83,7 +84,7 @@ export async function writeView(main, ctx, id) {
   const tabPrev = h('button', { type: 'button', class: 'tab-btn', onclick: () => showTab('preview') }, 'Preview');
   function showTab(which) {
     const prev = which === 'preview';
-    if (prev) preview.replaceChildren(renderMarkdown(text));
+    if (prev) preview.replaceChildren(renderMarkdown(cleanReportText(text)));
     preview.hidden = !prev;
     ta.hidden = prev;
     tabEdit.classList.toggle('active', !prev);
@@ -94,6 +95,8 @@ export async function writeView(main, ctx, id) {
     h('summary', {}, 'Formatting help'),
     h('ul', {},
       h('li', {}, 'Keep the headings of the template (lines starting with ##), so all reports look alike to reviewers.'),
+      h('li', {}, 'Notes between <!-- and --> are guidance only. They are removed when you submit, so you can leave them in.'),
+      h('li', {}, 'Write from your own clinical judgment. Do not use ChatGPT or other AI tools for this report.'),
       h('li', {}, 'Tables: one row per line, cells separated by | . Add rows by copying a line.'),
       h('li', {}, 'Numbered list: "1. ", bullet list: "- ". Bold: **text**.'),
       h('li', {}, 'Do not sign the report or mention your name, credentials or workplace.')));
@@ -101,8 +104,8 @@ export async function writeView(main, ctx, id) {
   const submitBtn = h('button', {
     class: 'primary', type: 'button', hidden: readOnly,
     onclick: async () => {
-      const body = text.trim();
-      if (template && body === template.trim()) { toast('The report is still the empty template.', 'error'); return; }
+      const body = cleanReportText(text);
+      if (template && body === cleanReportText(template)) { toast('The report is still the empty template.', 'error'); return; }
       if (body.length < MIN_CHARS) { toast(`The report is too short (at least ${MIN_CHARS} characters).`, 'error'); return; }
       if (!(await ask('Submit this report? It will go to other dietitians for review, and you will not be able to change it afterwards.', { okLabel: 'Submit report' }))) return;
       submitBtn.disabled = true;

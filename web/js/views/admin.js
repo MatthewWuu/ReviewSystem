@@ -339,6 +339,7 @@ const CASE_FORMAT = `[
     "template_md": "## Priorities\\n…",      // optional: the editor's starting text; use the same
                                             // template as the AI reports so reviewers cannot tell them apart
     "batch": "pilot1",                      // optional
+    "case_group": "NO-P001",                // optional: cases of one patient (Day 1, Day 2) go to one writer
     "meta": {}                              // optional notes for the study team
   }
 ]`;
@@ -386,12 +387,18 @@ async function writing(body, ctx) {
   // auto
   const perCase = h('input', { type: 'number', min: 1, max: 5, value: 1, style: { width: '4em' } });
   const batchSel = h('select', {}, h('option', { value: '' }, 'All cases'), batches.map((b) => h('option', { value: b }, `Batch ${b}`)));
+  // Only the chosen dietitians write: keeps writers and assessors apart.
+  const writerBoxes = writers.map((p) => ({ p, box: h('input', { type: 'checkbox', checked: true, value: p.id }) }));
+  const writerPick = h('div', { class: 'row writer-pick' }, h('span', {}, 'Writers:'),
+    writerBoxes.map(({ p, box }) => h('label', { class: 'choice' }, box, h('span', {}, p.display_name || p.email))));
   const autoBtn = h('button', {
     class: 'primary', type: 'button',
     onclick: async () => {
+      const chosen = writerBoxes.filter((x) => x.box.checked).map((x) => x.p.id);
+      if (!chosen.length) { toast('Tick at least one writer.', 'error'); return; }
       autoBtn.disabled = true;
       try {
-        const n = await api.autoAssignWriting(Number(perCase.value), batchSel.value);
+        const n = await api.autoAssignWriting(Number(perCase.value), batchSel.value, chosen.length === writers.length ? null : chosen);
         toast(`Created ${n} new writing tasks.`, 'ok');
         rerender();
       } catch (e) { toast(errText(e), 'error', 8000); autoBtn.disabled = false; }
@@ -423,7 +430,8 @@ async function writing(body, ctx) {
       h('div', { class: 'row' }, fileIn, importBtn), status),
     h('div', { class: 'card' },
       h('h2', {}, 'Automatic assignment'),
-      h('p', { class: 'muted' }, `Tops up every case to the chosen number of writers, fewest tasks first; skips paused accounts. ${unassigned} case(s) have no writer yet; ${writers.length} active dietitians.`),
+      h('p', { class: 'muted' }, `Tops up every case to the chosen number of writers. All cases of one patient (same group, e.g. Day 1 and Day 2) go to the same writer; otherwise fewest tasks first. Only the ticked dietitians get tasks, so assessors can be left out. ${unassigned} case(s) have no writer yet; ${writers.length} active dietitians.`),
+      writerPick,
       h('div', { class: 'row' }, h('label', {}, 'Writers per case ', perCase), h('label', {}, 'Cases ', batchSel), autoBtn)),
     h('div', { class: 'card' },
       h('h2', {}, 'Assign one case by hand'),
@@ -462,12 +470,13 @@ async function writing(body, ctx) {
             }, 'Remove')));
       })),
     h('h2', {}, `Cases (${cases.length})`),
-    table(['External id', 'Title', 'Batch', 'Writers', ''],
+    table(['External id', 'Title', 'Patient', 'Batch', 'Writers', ''],
       cases.map((c) => {
         const mine = tasks.filter((t) => t.case_id === c.id);
         return h('tr', {},
           h('td', { class: 'mono small' }, c.external_id),
           h('td', {}, c.title),
+          h('td', { class: 'mono small' }, c.case_group || ''),
           h('td', {}, c.batch || ''),
           h('td', {}, `${mine.filter((t) => t.status === 'submitted').length} / ${mine.length} submitted`),
           h('td', { class: 'right' }, h('button', { class: 'link', type: 'button', onclick: () => showCase(c) }, 'Preview')));

@@ -120,4 +120,42 @@ select t.expect_error('select * from public.writing_cases', 'permission denied')
 select t.expect_error($$select public.save_writing(gen_random_uuid(), 'x', 0)$$, 'permission denied');
 
 reset role;
+
+-- ================================================================ patient groups, chosen writers, template guidance
+set role authenticated;
+select t.as_user('admin@x.org');
+insert into public.writing_cases (external_id, title, case_md, template_md, batch, case_group)
+  select 'NO-E' || lpad(p::text, 3, '0') || '_d' || d, 'NO-E' || lpad(p::text, 3, '0') || ' Day ' || d, 'case', 
+         E'## Dietary assessment\n<!-- describe the day -->\n\n## Follow-up\n<!-- when to check -->\n', 'formal',
+         'NO-E' || lpad(p::text, 3, '0')
+  from generate_series(1, 12) p, generate_series(1, 2) d;
+select t.check(public.auto_assign_writing(1, 'formal',
+  array(select id from public.profiles where email in ('r1@x.org', 'r2@x.org', 'r3@x.org'))) = 24, '12 patients x 2 days assigned');
+select t.check((select bool_and(n = 1) from (select count(distinct w.writer_id) n from public.writing_tasks w
+                join public.writing_cases c on c.id = w.case_id where c.batch = 'formal' group by c.case_group) x),
+               'both days of a patient go to the same writer');
+select t.check((select array_agg(n order by n) = '{8,8,8}' from (select count(*) n from public.writing_tasks w
+                join public.writing_cases c on c.id = w.case_id where c.batch = 'formal' group by w.writer_id) x),
+               'only the 3 chosen writers, 4 patients (8 days) each');
+select t.check(not exists (select 1 from public.writing_tasks w join public.writing_cases c on c.id = w.case_id
+                           join public.profiles p on p.id = w.writer_id where c.batch = 'formal' and p.email = 'r4@x.org'),
+               'a dietitian who is not chosen writes nothing (assessor firewall)');
+
+reset role;
+create temp table g as
+  select w.id, p.email from public.writing_tasks w join public.writing_cases c on c.id = w.case_id
+  join public.profiles p on p.id = w.writer_id where c.external_id = 'NO-E001_d1';
+grant select on g to authenticated;
+set role authenticated;
+select t.as_user((select email from g));
+select public.save_writing((select id from g), E'## Dietary assessment\n<!-- describe the day -->\n\n## Follow-up\n<!-- when to check -->\n', 0);
+select t.expect_error($$select public.submit_writing((select id from g))$$, 'empty template');
+select public.save_writing((select id from g), E'## Dietary assessment\n<!-- describe the day -->\nEnergy about 1,500 kcal; sodium 3,900 mg mostly from deli meat and canned soup; fiber 9 g.\n\n\n\n## Follow-up\n<!-- when to check -->\nRecheck a 24-hour recall in 4 weeks; review blood pressure log and weight; repeat potassium if diuretic dose changes.', 0);
+select public.submit_writing((select id from g));
+select t.as_user('admin@x.org');
+select t.check((select r.body_md from public.reports r join public.writing_tasks w on w.report_id = r.id where w.id = (select id from g)) !~ '<!--',
+               'template guidance comments are removed from the report');
+select t.check((select r.body_md from public.reports r join public.writing_tasks w on w.report_id = r.id where w.id = (select id from g)) !~ E'\n\n\n',
+               'blank-line runs collapsed');
+reset role;
 select 'ALL WRITING TESTS PASSED' as result;

@@ -7,3 +7,4 @@ node_modules/
 dev/.secrets/
 dev/pdf_converted_sample.jsonl
 __pycache__/
+out/

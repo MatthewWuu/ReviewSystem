@@ -392,10 +392,18 @@ await step('admin: writing tab auto-assigns cases to dietitians', async () => {
   await go('#admin-writing');
   assert.match(text(), /Import cases/);
   assert.match(text(), /2 case\(s\) have no writer yet/);
+  const boxes = $$('.writer-pick input[type=checkbox]');
+  assert.ok(boxes.length >= 2 && boxes.every((b) => b.checked), 'every dietitian ticked by default');
+  boxes.forEach((b) => { b.checked = false; });
+  button('Assign').click();
+  await settle();
+  assert.equal(sb.calls.filter((c) => c.rpc === 'auto_assign_writing').length, 0, 'nobody ticked: no call');
+  boxes.forEach((b) => { b.checked = true; });
   button('Assign').click();
   await settle();
   const call = sb.calls.filter((c) => c.rpc === 'auto_assign_writing').pop();
   assert.equal(call.args.p_per_case, 1);
+  assert.equal(call.args.p_writers, null, 'all ticked: no writer filter');
   assert.equal(sb.db.writing_tasks.length, 2);
   assert.match(text(), /Writing tasks \(2\)/);
   assert.match(text(), /0 \/ 1 submitted/);

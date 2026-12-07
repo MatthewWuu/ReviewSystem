@@ -8,7 +8,7 @@ import {
   missingRequired, isVisible, pruneAnswers, validateDefinition, formatAnswer, scaleValues,
 } from '../web/js/rubric.js';
 import { csvCell, toCSV, reviewsWide, reviewsLong } from '../web/js/export.js';
-import { parseReportFile, parseCaseFile } from '../web/js/reports.js';
+import { parseReportFile, parseCaseFile, cleanReportText } from '../web/js/reports.js';
 
 const root = new URL('..', import.meta.url);
 const def = {
@@ -140,12 +140,36 @@ test('case files for dietitian writing: generated file parses, problems reported
     { external_id: 'a', title: 't' },
     { external_id: 'a', title: 't', case_md: 'c', template_md: 3 },
     { external_id: 'b', title: 't', case_md: 'c', body_md: 'x' },
+    { external_id: 'g', title: 't', case_md: 'c', case_group: 7 },
   ]));
-  assert.equal(bad.errs.length, 4, bad.errs.join('\n'));
+  assert.equal(bad.errs.length, 5, bad.errs.join('\n'));
   assert.match(bad.errs.join('\n'), /missing "case_md"/);
   assert.match(bad.errs.join('\n'), /duplicate external_id/);
   assert.match(bad.errs.join('\n'), /template_md/);
   assert.match(bad.errs.join('\n'), /looks like a report file/);
+  assert.match(bad.errs.join('\n'), /case_group/);
+});
+
+test('study case files (pilot and formal) parse, one patient per group, both days', () => {
+  for (const [dir, n] of [['pilot', 8], ['formal', 240]]) {
+    let raw;
+    try { raw = readFileSync(new URL(`../out/${dir}/writing_cases.jsonl`, import.meta.url), 'utf8'); } catch { continue; } // not in the public repo
+    const { items, errs } = parseCaseFile(raw);
+    assert.deepEqual(errs, []);
+    assert.equal(items.length, n);
+    const groups = new Map();
+    for (const c of items) groups.set(c.case_group, [...(groups.get(c.case_group) || []), c.external_id]);
+    for (const [g, ids] of groups) assert.deepEqual(ids.sort(), [`${g}_d1`, `${g}_d2`]);
+    for (const c of items) {
+      assert.doesNotMatch(c.case_md + c.title, /SEQN|NutriOrion|Ã|â€/, `${c.external_id}: no ids, no mojibake`);
+      assert.ok(cleanReportText(c.template_md).length < c.template_md.length, 'template has guidance comments');
+    }
+  }
+});
+
+test('cleanReportText drops template guidance comments and extra blank lines', () => {
+  assert.equal(cleanReportText('## A\n<!-- say what -->\n\n\n\ntext <!-- multi\nline --> end\n'), '## A\n\ntext  end');
+  assert.equal(cleanReportText(null), '');
 });
 
 test('real NutriOrion reports file parses and hides its source in ids and titles', () => {

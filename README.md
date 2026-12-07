@@ -91,8 +91,9 @@ dev/        本地测试：Postgres 上的权限测试、jsdom 上的页面测�
    - 完整 JSON：含问卷定义和每次提交的历史快照，用于归档
 
 7. **营养师写报告**（Admin → Writing）：
-   - **上传病例**：JSON 数组或 JSON Lines，每条有 `external_id`、`title`、`case_md`，可选 `template_md`（编辑框的初始文字）和 `batch`。可以用下面的 `tools/nutriorion_to_reports.py` 生成。
-   - **分配**：自动分配会把每个病例分给 N 位营养师（默认 1），任务最少的人优先；也可以手动分配单个病例。
+   - **上传病例**：JSON 数组或 JSON Lines，每条有 `external_id`、`title`、`case_md`，可选 `template_md`（编辑框的初始文字）、`batch` 和 `case_group`（同一病人的几天填同一个值）。可以用下面的 `tools/sampling_to_writing_cases.py`（研究抽样）或 `tools/nutriorion_to_reports.py`（旧演示病例）生成。
+   - **分配**：自动分配会把每个病例分给 N 位营养师（默认 1）。同一 `case_group` 的病例分给同一个人，其余按任务最少优先。只有勾选的营养师会拿到任务：把评估人取消勾选，写报告的人和评估人就分开了。也可以手动分配单个病例。
+   - **模板里的提示**：模板里 `<!-- ... -->` 之间的文字是写作提示，提交时自动删掉，营养师可以不删。
    - **提交后**：营养师提交后，报告自动出现在 Reports 页，来源是 `dietitian · 姓名`，然后在 Assignments 里照常分配审阅，作者不会审到自己的报告。报告的标题沿用病例标题（如 "Case 004"），编号来自同一套随机编号，所以从编号看不出来源。
    - **模板**：模板要和 AI 报告用同一套标题和表格，否则审阅人能从格式认出来源。`nutriorion_to_reports.py` 生成的 AI 报告和写作模板是同一套：Priorities / Recommendations（Continue、Replace、Add 三张表）/ Summary for the patient。
    - **改稿**：管理员可以"Reopen"已提交的写作任务。生成的报告会撤回，前提是还没有人开始审它；提交过的原文都留在历史里。
@@ -116,6 +117,23 @@ srun -p h200hour --mem=4G -c 2 -t 00:10:00 python3 tools/nutriorion_to_reports.p
 - **输出**：`reports.jsonl` 在 Reports 页上传；`writing_cases.jsonl` 在 Writing 页上传。
 - **`--reports` 的两种输入**：可以是 2025-11 标注轮的 PDF 报告列表，也可以是一个放 `result_<SEQN>.json` 的文件夹，例如 `camera_ready/results/rebuttal/nutriorion_gpt41`。
 - **收入字段**：CIKM 病历里的 `income_to_poverty_ratio` 实际上是 NHANES 的家庭年收入分档代码 INDHHIN2，取值 1–15 和 77，不是收入贫困比。脚本按收入分档显示，比如 "$20,000–24,999"。
+
+## 研究抽样病例（RD 写报告）
+
+`tools/sampling_to_writing_cases.py` 把 2026-12-01 的抽样病例包（`observed_case_input_v1`，NHANES 自报中风病人）转成写作病例：一个病人的每一天是一个病例（`NO-P001_d1`、`NO-P001_d2`），两天用同一个 `case_group`。
+
+```bash
+srun -p h200hour --mem=4G -c 2 -t 00:10:00 \
+  /local/scratch/jwu576/conda_envs/nutrireview-pdf/bin/python tools/sampling_to_writing_cases.py \
+    --packets ../FIM-Agent/docs/nutriorion_sampling_2026-12-01/supporting/case_inputs \
+    --role pilot --batch pilot --out out/pilot      # 4 人 × 2 天 = 8 个病例
+# 正式：--role formal --batch formal --out out/formal  → 120 人 × 2 天 = 240 个病例
+```
+
+- **病例信息**：年龄（≥80 岁是 NHANES 顶码）、性别、族裔、教育、收入贫困比；身高体重 BMI；自报诊断；身体活动；处方药（没有剂量）；当天的 24 小时膳食回顾（时间、餐次、克数），全天营养素合计和 FPED 食物组。**没有化验值**。不含 SEQN。
+- **模板**：按研究计划要求的 8 项内容：膳食评估、优先问题（1–3 个）、量化目标、替换建议、推荐的一天食谱、药物–营养注意事项、缺失数据和局限、随访。每节有 `<!-- -->` 写作提示。模板格式是提议稿，计划里写的是"待定"。AI 组的报告要用同一套标题。
+- **输出**：`out/<batch>/writing_cases.jsonl`，加上前两个病例的 `preview_*.md`。`out/` 不进仓库（仓库是公开的）。
+- **流程**：先上传 pilot 批，分给 3 位写报告的营养师（评估的 2 位不勾选），计时试点完成后再上传 formal 批。
 
 ## PDF 报告转换
 
@@ -153,3 +171,4 @@ srun -p h200hour --mem=4G -c 2 -t 00:15:00 bash dev/run_js_tests.sh
 - 正式问卷：等定稿后在 Admin → Rubrics 里新建版本即可，不用改代码。
 - 一致性统计（Krippendorff's α 等）：导出后在分析脚本里算。
 - 营养师在网站外写好的报告（Word / PDF）：先用 `tools/pdf_to_reports.py` 转成文字，再由管理员上传。
+- 研究计划里的评估方式（一组 8 份报告：4 组 × 2 天并排看、排序），目前网站是一份一份地审。

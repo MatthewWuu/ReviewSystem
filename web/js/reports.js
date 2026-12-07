@@ -1,5 +1,12 @@
 // Parsing and checking a report upload file. Pure logic, no DOM.
 
+// Report text as it is stored at submission: template guidance written as
+// <!-- comments --> is removed and runs of blank lines collapsed. Mirrors
+// submit_writing() in schema.sql.
+export function cleanReportText(md) {
+  return String(md || '').replace(/<!--[\s\S]*?-->/g, '').replace(/\n{3,}/g, '\n\n').trim();
+}
+
 function parseItems(text) {
   const trimmed = text.replace(/^﻿/, '').trim();
   if (trimmed.startsWith('[')) return JSON.parse(trimmed);
@@ -22,6 +29,7 @@ export function parseCaseFile(text) {
     if (!it.title || typeof it.title !== 'string') errs.push(`${w}: missing "title".`);
     if (!it.case_md || typeof it.case_md !== 'string') errs.push(`${w}: missing "case_md".`);
     if (it.template_md != null && typeof it.template_md !== 'string') errs.push(`${w}: "template_md" must be a string.`);
+    if (it.case_group != null && typeof it.case_group !== 'string') errs.push(`${w}: "case_group" must be a string.`);
     if (it.body_md != null) errs.push(`${w}: has "body_md"; this looks like a report file (use Admin → Reports).`);
   });
   return { items, errs };

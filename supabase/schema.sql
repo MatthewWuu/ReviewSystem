@@ -124,6 +124,9 @@ create table if not exists public.writing_cases (
   meta        jsonb not null default '{}'::jsonb,   -- notes for the study team (writers of the case can read it)
   created_at  timestamptz not null default now()
 );
+-- Cases of one patient (e.g. recall Day 1 and Day 2) share a group; automatic
+-- assignment gives a whole group to the same writer.
+alter table public.writing_cases add column if not exists case_group text;
 
 create table if not exists public.writing_tasks (
   id             uuid primary key default gen_random_uuid(),
@@ -416,8 +419,9 @@ begin
   end if;
   select * into c from public.writing_cases where id = t.case_id;
   select * into w from public.profiles where id = t.writer_id;
-  body := btrim(coalesce(t.body_md, ''));
-  if c.template_md is not null and body = btrim(c.template_md) then
+  -- guidance in the template is written as <!-- comments -->; it never reaches the report
+  body := btrim(regexp_replace(regexp_replace(coalesce(t.body_md, ''), '<!--.*?-->', '', 'g'), '\n{3,}', E'\n\n', 'g'));
+  if c.template_md is not null and body = btrim(regexp_replace(regexp_replace(c.template_md, '<!--.*?-->', '', 'g'), '\n{3,}', E'\n\n', 'g')) then
     raise exception 'NUTRIREVIEW: the report is still the empty template';
   end if;
   if char_length(body) < 200 then
@@ -469,9 +473,13 @@ begin
 end;
 $$;
 
--- Give every case (optionally one batch) p_per_case writers: fewest writing tasks
--- first, then random. Returns the number of new tasks.
-create or replace function public.auto_assign_writing(p_per_case integer default 1, p_batch text default null)
+-- Give every case (optionally one batch) p_per_case writers, chosen from p_writers
+-- (default: every active dietitian). A writer who already has a case of the same
+-- group (same patient) gets the rest of it; otherwise fewest writing tasks first,
+-- then random. Returns the number of new tasks.
+drop function if exists public.auto_assign_writing(integer, text);
+create or replace function public.auto_assign_writing(
+  p_per_case integer default 1, p_batch text default null, p_writers uuid[] default null)
 returns integer
 language plpgsql security definer set search_path = public as $$
 declare
@@ -483,17 +491,23 @@ begin
   if not public.is_admin() then raise exception 'NUTRIREVIEW: admins only'; end if;
   if p_per_case < 1 or p_per_case > 10 then raise exception 'NUTRIREVIEW: p_per_case out of range'; end if;
   for c in
-    select id from public.writing_cases
+    select id, case_group from public.writing_cases
     where p_batch is null or batch = p_batch
-    order by random()
+    order by coalesce(case_group, id::text), external_id
   loop
     need := p_per_case - (select count(*) from public.writing_tasks where case_id = c.id);
     while need > 0 loop
       select p.id into w
       from public.profiles p
       where p.role = 'reviewer' and p.active
+        and (p_writers is null or p.id = any(p_writers))
         and not exists (select 1 from public.writing_tasks x where x.case_id = c.id and x.writer_id = p.id)
-      order by (select count(*) from public.writing_tasks x where x.writer_id = p.id), random()
+      order by
+        (c.case_group is not null and exists (
+           select 1 from public.writing_tasks x join public.writing_cases y on y.id = x.case_id
+           where x.writer_id = p.id and y.case_group = c.case_group)) desc,
+        (select count(*) from public.writing_tasks x where x.writer_id = p.id),
+        random()
       limit 1;
       exit when w is null;
       insert into public.writing_tasks (case_id, writer_id, assigned_by) values (c.id, w, auth.uid());
@@ -740,6 +754,6 @@ grant execute on function
   public.save_review(uuid, jsonb, text, integer), public.submit_review(uuid),
   public.reopen_review(uuid), public.auto_assign(uuid, integer, text),
   public.save_writing(uuid, text, integer), public.submit_writing(uuid),
-  public.reopen_writing(uuid), public.auto_assign_writing(integer, text)
+  public.reopen_writing(uuid), public.auto_assign_writing(integer, text, uuid[])
   to authenticated;
 -- the auth service inserts into auth.users as supabase_auth_admin; the trigger is security definer.
